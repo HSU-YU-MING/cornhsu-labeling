@@ -3,8 +3,8 @@
 ## 未發佈
 
 - **相依**(none):SourceLink 10.0.403 → 11.0.100(只在建置時用,套件的相依不變);測試與範例的 Microsoft.NET.Test.Sdk 18.12.0、
-  xunit.runner.visualstudio 4.0.1、SQLitePCLRaw.bundle_e_sqlite3 3.0.5;CI 的 actions/setup-dotnet 6.1.0。
-  合併 dependabot #33～#36。發布套件的 EF Core 與 Roslyn 樓地板沒動。
+  xunit.runner.visualstudio 4.0.2、SQLitePCLRaw.bundle_e_sqlite3 3.0.5;CI 的 actions/setup-dotnet 6.1.0。
+  合併 dependabot #33～#36、#38。發布套件的 EF Core 與 Roslyn 樓地板沒動。
 
 - **發版流程**(none):GitHub Release 的內容改成在**推上 nuget.org 之前**就抽好,
   抽不到就直接擋下。原本抽取放在最後一步「Create GitHub Release」,抽不到會安靜退回

@@ -462,6 +462,14 @@ on the same machine. A context that tracks few entities — for example one that
   `LabelMatch.All` and more than eight names so is the set of matching entities, so links attached or
   detached afterwards do not change what that query returns. For current results, call the method
   again rather than enumerating an earlier query again.
+- **Your query filters (soft delete, say) apply to the entities, not to the links.** `QueryByLabelAsync`,
+  `QueryByLabelsAsync` and `QueryWithoutLabelsAsync` return queries over your entity set, so the filters apply;
+  call `IgnoreQueryFilters()` on the returned query to include the hidden entities (on EF Core 10,
+  `IgnoreQueryFilters(["SoftDelete"])` turns off only that named filter). The cross-type `FindByLabelAsync` and
+  `FindByLabelsAsync` apply them too and cannot turn them off; use the typed queries when you need the hidden
+  entities. `GetUsageCountsAsync` counts links, so hidden entities are included in the counts.
+  `GetLabelsOfAsync` and `GetLabelsOfManyAsync` read the labels of whatever entities you pass, and `MergeAsync`
+  moves the links of hidden entities as well.
 - **`LabelRegistry` must be an application-wide singleton.** EF Core's model cache is keyed by
   DbContext type, so handing the same DbContext type a different registry gives you a wrongly
   cached model — silently, with no error. `AddLabeling` already registers it as a Singleton.

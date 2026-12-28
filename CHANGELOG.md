@@ -2,6 +2,22 @@
 
 ## 未發佈
 
+- **新增 `MergeAsync`:把重複的標籤併成一個**(minor),例如「前端」併進「前端開發」。過去只有改名和刪除,
+  使用者要自己逐型別查、逐筆貼新標籤、再刪舊的,中途失敗會停在一半,忘了關「含子孫」就會搬太多。
+  - 一次 `SaveChanges`:各型別的連結改貼目標、來源的子標籤搬到目標底下、來源刪掉,要嘛全部生效,要嘛全部不生效。
+  - 只貼來源的實體沿用原本的 `AttachedAt`;兩個都貼的留目標的連結。追蹤器裡還沒存的增刪也算。
+  - 連結直接從連結表讀,被查詢篩選器濾掉的實體(例如軟刪除的)也會搬。
+  - 目標保留自己的名稱、顏色、圖示與父標籤。來源、目標與被搬的子標籤都輪換並發戳記,
+    「A 併進 B」與「B 併進 A」同時發生時,後存的一邊撞並發例外,而不是兩個標籤一起消失。
+  - 擋下且什麼都不動的情況:兩個 Id 相同(`ArgumentException`)、標籤不存在、目標是來源的子孫,
+    以及**你自己的資料表還有外鍵指著來源**(`InvalidOperationException`,訊息列出每一處)。刪掉來源會依刪除行為
+    把它們設成 null、連資料一起刪掉,或讓存檔失敗,而套件不知道它們該改指哪裡;先改指目標並存檔,再合併。
+    以 `Label.Id` 為主鍵的 1:1 伴生表不算,跟 `DeleteAsync` 一樣依刪除行為處理。
+  - 已知限制:合併讀完連結、還沒存檔之間別人貼到來源的連結,會跟著來源被刪掉(README「Limitations」)。
+  - 公開型別新增 `ILabelMerger` 與 `LabelStoreExtensions.MergeAsync`。**`ILabelStore` 沒有變**,其他實作不必改;
+    沒實作 `ILabelMerger` 的 store 呼叫時拋 `NotSupportedException`。相依樓地板(EF Core 8.0.11)不變,
+    用到的 EF API 在 EF Core 8 與 10 的簽章相同(兩條線都實跑過)。
+
 - **相依**(none):SourceLink 10.0.403 → 11.0.100(只在建置時用,套件的相依不變);測試與範例的 Microsoft.NET.Test.Sdk 18.12.0、
   xunit.runner.visualstudio 4.0.2、SQLitePCLRaw.bundle_e_sqlite3 3.0.5;CI 的 actions/setup-dotnet 6.1.0。
   合併 dependabot #33～#36、#38。發布套件的 EF Core 與 Roslyn 樓地板沒動。

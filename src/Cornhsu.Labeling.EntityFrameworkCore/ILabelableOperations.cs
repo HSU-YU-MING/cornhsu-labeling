@@ -31,6 +31,14 @@ internal interface ILabelableOperations : ILabelableDescriptor
     /// <summary>批次版:語意同 <see cref="AddMissingLinksAsync"/>,既有連結一次查詢,追蹤器裡還沒存的也算在內。動過的項目記進 <paramref name="undo"/>。</summary>
     Task AddMissingLinksManyAsync(DbContext db, IReadOnlyList<ILabelable> entities, IReadOnlyList<Label> labels, TrackerSnapshot undo, CancellationToken ct);
 
+    /// <summary>
+    /// 合併標籤時搬這個型別的連結(不呼叫 SaveChanges):只貼來源的實體改貼目標、沿用來源連結的 AttachedAt;
+    /// 兩個都貼的留目標的連結;來源的連結全部標成刪除。以實際生效的狀態為準(追蹤器裡還沒存的增刪也算)。
+    /// 直接讀連結表、不經實體,所以消費端查詢篩選器濾掉的實體也會搬。動過的項目記進 <paramref name="undo"/>。
+    /// 回傳改貼到目標的實體數。
+    /// </summary>
+    Task<int> MoveLinksAsync(DbContext db, Guid sourceId, Guid targetId, TrackerSnapshot undo, CancellationToken ct);
+
     /// <summary>移除實體與指定標籤之間的連結(不呼叫 SaveChanges)。移除前的狀態記進 <paramref name="undo"/>。</summary>
     Task RemoveLinksAsync(DbContext db, ILabelable entity, IReadOnlyCollection<Guid> labelIds, TrackerSnapshot undo, CancellationToken ct);
 

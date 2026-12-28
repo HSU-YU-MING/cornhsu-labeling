@@ -1,11 +1,14 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Cornhsu.Labeling.EntityFrameworkCore;
 
-internal sealed class EfLabelStore<TContext> : ILabelStore, ILabelSetReplacer, ILabelSuggester, ILabelExclusionQuery
+internal sealed class EfLabelStore<TContext> : ILabelStore, ILabelSetReplacer, ILabelSuggester, ILabelExclusionQuery, ILabelMerger
     where TContext : DbContext
 {
     private readonly TContext _db;
@@ -252,6 +255,68 @@ internal sealed class EfLabelStore<TContext> : ILabelStore, ILabelSetReplacer, I
         // 各型別的連結由 cascade delete 自動清除
         await SaveOrRestoreAsync(undo, () => { _db.Set<Label>().Remove(label); return Task.CompletedTask; }, ct).ConfigureAwait(false);
         _logger.LogDebug("deleted label '{Name}' (Id: {Id})", label.Name, labelId);
+    }
+
+    public async Task MergeAsync(Guid sourceId, Guid targetId, CancellationToken ct = default)
+    {
+        if (sourceId == targetId)
+            throw new ArgumentException("cannot merge a label into itself.", nameof(targetId));
+
+        var source = await _db.Set<Label>().FindAsync(new object[] { sourceId }, ct).ConfigureAwait(false)
+            ?? throw new InvalidOperationException($"label {sourceId} not found.");
+        var target = await _db.Set<Label>().FindAsync(new object[] { targetId }, ct).ConfigureAwait(false)
+            ?? throw new InvalidOperationException($"label {targetId} not found.");
+
+        // 動追蹤器之前先把會擋下的情況都查完:這兩項只讀
+        await EnsureNotDescendantAsync(source, target, ct).ConfigureAwait(false);
+        await EnsureNotReferencedByOthersAsync(source, ct).ConfigureAwait(false);
+
+        var undo = new TrackerSnapshot(_db);
+        var moved = 0;
+        var children = 0;
+        await SaveOrRestoreAsync(undo, async () =>
+        {
+            // 動手之前追蹤器裡就有的項目:最後只記它們的狀態。不能等改完再列舉——那時會把 store 新加的連結
+            // 記成 Added,還原時 detach 之後又被放回 Added,下一次存檔照樣寫進去
+            var before = TrackedEntries().ToList();
+
+            // 先記下要改值的項目(連值一起記):TrackerSnapshot 以第一次記下的為準,下面「其餘項目只記狀態」不會蓋掉它們
+            undo.Capture(_db.Entry(source));
+            undo.Own(source);
+            undo.Capture(_db.Entry(target));
+            undo.Own(target);
+
+            foreach (var d in _registry.Operations)
+                moved += await d.MoveLinksAsync(_db, sourceId, targetId, undo, ct).ConfigureAwait(false);
+
+            // 子標籤搬到目標底下。被搬的也是這次要寫的:輪換並發戳記,衝突時一律重讀(同 UpdateAsync 搬移的標籤)
+            await _db.Set<Label>().Where(l => l.ParentId == sourceId).LoadAsync(ct).ConfigureAwait(false);
+            foreach (var entry in TrackedLabelEntries()
+                         .Where(e => e.State != EntityState.Deleted && e.Entity.ParentId == sourceId))
+            {
+                undo.Capture(entry);
+                undo.Own(entry.Entity);
+                entry.Property(l => l.ParentId).CurrentValue = targetId;
+                entry.Property(l => l.ConcurrencyStamp).CurrentValue = Guid.NewGuid();
+                children++;
+            }
+
+            // 目標也輪換戳記:「A 併進 B」與「B 併進 A」同時發生時,沒輪換的話兩邊都存得進去,兩個標籤連同連結一起消失;
+            // 輪換之後後存的那一邊撞並發例外
+            _db.Entry(target).Property(l => l.ConcurrencyStamp).CurrentValue = Guid.NewGuid();
+
+            // Remove 的當下 EF 會 cascade(伴生列等);照 DeleteAsync 的做法先記下,失敗時放得回去。
+            // 上面搬動時才載入、沒改到的項目不必記:來源的連結已經拿掉、子標籤已經搬走,cascade 碰不到它們
+            foreach (var entry in before.Where(e => ReferencesLabel(e, sourceId)))
+                undo.Capture(entry);
+            foreach (var entry in before)
+                undo.Capture(entry, withValues: false);
+
+            _db.Set<Label>().Remove(source);
+        }, ct).ConfigureAwait(false);
+
+        _logger.LogDebug("merged label '{Source}' into '{Target}': {Moved} links moved, {Children} children moved",
+            source.Name, target.Name, moved, children);
     }
 
     // ---- 貼標 / 撕標 ----
@@ -620,16 +685,7 @@ internal sealed class EfLabelStore<TContext> : ILabelStore, ILabelSetReplacer, I
                 throw new InvalidOperationException($"label '{label.Name}' cannot be its own parent.");
         }
 
-        var all = await _db.Set<Label>().AsNoTracking()
-            .Select(l => new { l.Id, l.ParentId })
-            .ToListAsync(ct).ConfigureAwait(false);
-        var parentOf = all.ToDictionary(x => x.Id, x => x.ParentId);
-        foreach (var entry in TrackedLabelEntries())
-        {
-            if (entry.State == EntityState.Added
-                || (entry.State == EntityState.Modified && entry.Property(l => l.ParentId).IsModified))
-                parentOf[entry.Entity.Id] = entry.Entity.ParentId;
-        }
+        var parentOf = await LoadParentMapAsync(ct).ConfigureAwait(false);
 
         foreach (var label in toCheck)
         {
@@ -646,6 +702,119 @@ internal sealed class EfLabelStore<TContext> : ILabelStore, ILabelSetReplacer, I
                 if (++hops > parentOf.Count) break;   // 資料已異常成環時的防呆,交給上面的檢查擋
             }
         }
+    }
+
+    /// <summary>
+    /// 每個標籤的父標籤:以資料庫的階層為底,疊上追蹤器裡還沒存檔的 ParentId(同一次 SaveChanges 會一起送出)。
+    /// </summary>
+    private async Task<Dictionary<Guid, Guid?>> LoadParentMapAsync(CancellationToken ct)
+    {
+        var all = await _db.Set<Label>().AsNoTracking()
+            .Select(l => new { l.Id, l.ParentId })
+            .ToListAsync(ct).ConfigureAwait(false);
+        var parentOf = all.ToDictionary(x => x.Id, x => x.ParentId);
+        foreach (var entry in TrackedLabelEntries())
+        {
+            if (entry.State == EntityState.Added
+                || (entry.State == EntityState.Modified && entry.Property(l => l.ParentId).IsModified))
+                parentOf[entry.Entity.Id] = entry.Entity.ParentId;
+        }
+        return parentOf;
+    }
+
+    /// <summary>
+    /// 合併前檢查:目標不能是來源的子孫。來源的子標籤會搬到目標底下,目標若在來源底下就會連自己一起成環,
+    /// 而且「把一個分類併進它自己的子分類」多半是選錯了,要使用者先把目標搬出來。
+    /// </summary>
+    private async Task EnsureNotDescendantAsync(Label source, Label target, CancellationToken ct)
+    {
+        if (target.ParentId is null) return;
+        var parentOf = await LoadParentMapAsync(ct).ConfigureAwait(false);
+        parentOf[target.Id] = target.ParentId;   // 目標本身用追蹤中的值(消費端可能剛改了、還沒偵測)
+
+        var current = target.ParentId;
+        var hops = 0;
+        while (current is not null && ++hops <= parentOf.Count)
+        {
+            if (current == source.Id)
+                throw new InvalidOperationException(
+                    $"label '{target.Name}' is a descendant of '{source.Name}', so '{source.Name}' cannot be merged into it; move '{target.Name}' out first.");
+            current = parentOf.TryGetValue(current.Value, out var next) ? next : null;
+        }
+    }
+
+    /// <summary>
+    /// 合併前檢查:消費端自己的資料表有沒有以外鍵指著來源標籤(例如單選的分類欄位)。刪掉來源時,
+    /// 那些外鍵會依刪除行為被設成 null(分類默默不見)、連資料一起刪掉,或讓存檔失敗——套件不知道它們該改指哪裡,
+    /// 所以有就擋下、什麼都不動,請消費端先改好、存檔再合併。
+    /// 不算的:連結表(由 MoveLinksAsync 搬)、Label 自己的父子外鍵(子標籤會搬)、以標籤 Id 為主鍵的 1:1 伴生表
+    /// (跟 DeleteAsync 一樣依它的刪除行為處理)。
+    /// 資料庫裡的用原生 SQL 數:不經查詢篩選器(軟刪除的列也算),表名欄名取自 model,值經屬性的型別對應(含值轉換器)轉成參數。
+    /// 追蹤器裡還沒存的也算(外鍵值或參考導覽指著來源)。
+    /// </summary>
+    private async Task EnsureNotReferencedByOthersAsync(Label source, CancellationToken ct)
+    {
+        var problems = new List<string>();
+        foreach (var fk in _db.Model.GetEntityTypes().SelectMany(t => t.GetDeclaredForeignKeys()))
+        {
+            if (!typeof(Label).IsAssignableFrom(fk.PrincipalEntityType.ClrType)) continue;
+            var dependent = fk.DeclaringEntityType;
+            if (typeof(Label).IsAssignableFrom(dependent.ClrType)) continue;
+            if (dependent.ClrType.IsGenericType && dependent.ClrType.GetGenericTypeDefinition() == typeof(LabelLink<,>)) continue;
+            if (fk.IsUnique && dependent.FindPrimaryKey() is { } pk && pk.Properties.SequenceEqual(fk.Properties)) continue;
+
+            var sourceEntry = _db.Entry(source);
+            var keyValues = fk.PrincipalKey.Properties.Select(p => sourceEntry.Property(p.Name).CurrentValue).ToArray();
+
+            var stored = await CountStoredReferencesAsync(fk, keyValues, ct).ConfigureAwait(false);
+            var unsaved = TrackedEntries().Count(e =>
+                e.State is not (EntityState.Deleted or EntityState.Detached)
+                && fk.DeclaringEntityType.IsAssignableFrom(e.Metadata)
+                && (fk.Properties.Select((p, i) => Equals(e.Property(p.Name).CurrentValue, keyValues[i])).All(same => same)
+                    || (fk.DependentToPrincipal is { } nav && ReferenceEquals(e.Reference(nav.Name).CurrentValue, source))));
+            if (stored + unsaved == 0) continue;
+
+            var where = $"{dependent.Name}.{string.Join("/", fk.Properties.Select(p => p.Name))}";
+            problems.Add(unsaved == 0 ? $"{where} ({stored} saved)" : $"{where} ({stored} saved, {unsaved} tracked)");
+        }
+
+        if (problems.Count > 0)
+            throw new InvalidOperationException(
+                $"label '{source.Name}' cannot be merged while rows of your own still reference it: {string.Join(", ", problems)}. " +
+                "Point them at the target label and save, then merge.");
+    }
+
+    /// <summary>資料庫裡有幾列以這個外鍵指著指定的主鍵值。每個對應到的資料表各數一次(TPH 共用一張表只數一次)。</summary>
+    private async Task<long> CountStoredReferencesAsync(IForeignKey fk, object?[] keyValues, CancellationToken ct)
+    {
+        var sql = _db.GetService<ISqlGenerationHelper>();
+        var seen = new HashSet<string>();
+        long total = 0;
+        foreach (var type in fk.DeclaringEntityType.GetDerivedTypesInclusive())
+        {
+            var table = type.GetTableName();
+            if (table is null) continue;   // 沒對應資料表(view、TPC 的抽象基底):沒有列可數
+            var schema = type.GetSchema();
+            var storeObject = StoreObjectIdentifier.Table(table, schema);
+            var columns = fk.Properties.Select(p => p.GetColumnName(storeObject)).ToList();
+            if (columns.Any(c => c is null)) continue;   // TPT 的子型別表沒有這個欄位
+            if (!seen.Add($"{schema}.{table}:{string.Join(",", columns)}")) continue;
+
+            using var command = _db.Database.GetDbConnection().CreateCommand();
+            var parameters = new object[fk.Properties.Count];
+            var conditions = new string[fk.Properties.Count];
+            for (var i = 0; i < fk.Properties.Count; i++)
+            {
+                var name = "p" + i;
+                parameters[i] = fk.Properties[i].GetRelationalTypeMapping()
+                    .CreateParameter(command, sql.GenerateParameterName(name), keyValues[i], nullable: false);
+                conditions[i] = $"{sql.DelimitIdentifier(columns[i]!)} = {sql.GenerateParameterNamePlaceholder(name)}";
+            }
+            var query = $"SELECT CAST(COUNT(*) AS BIGINT) AS {sql.DelimitIdentifier("Value")} " +
+                        $"FROM {sql.DelimitIdentifier(table, schema)} WHERE {string.Join(" AND ", conditions)}";
+            total += (await _db.Database.SqlQueryRaw<long>(query, parameters).ToListAsync(ct).ConfigureAwait(false)).Single();
+        }
+        return total;
     }
 
     /// <summary>

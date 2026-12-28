@@ -189,6 +189,10 @@ var withoutPaper = await store.QueryWithoutLabelsAsync<Note>(new[] { "論文" })
 var counts = await store.GetUsageCountsAsync();
 var uses   = counts.GetValueOrDefault(work.Id);
 
+// 重複的標籤(「同儕審稿」與「審稿中」):把連結全部搬到其中一個,刪掉另一個
+var dup = await store.CreateAsync("審稿中");
+await store.MergeAsync(sourceId: dup.Id, targetId: review.Id);   // 一次存檔;什麼時候會拋例外見下方
+
 await store.DeleteAsync(review.Id);    // 各型別的連結由 cascade delete 清除;
                                        // 還有子標籤時會拋例外
 ```
@@ -200,6 +204,14 @@ await store.DeleteAsync(review.Id);    // 各型別的連結由 cascade delete �
 
 `SuggestLabelsAsync` 在資料庫比對,所以分不分大小寫看 provider 與 collation。
 `QueryWithoutLabelsAsync` 回傳可以繼續組合的 `IQueryable`,完全沒貼標籤的實體也算在內,預設連貼了子孫標籤的也一起排除。
+
+`MergeAsync` 把一個標籤併進另一個,一次 `SaveChanges`:只貼來源的實體改貼目標,保留原本的 `AttachedAt`;
+兩個都貼的留目標的連結;來源的子標籤搬到目標底下;最後刪掉來源。連結直接從連結表讀,所以被你的查詢篩選器濾掉的實體
+(例如軟刪除的)也會一起搬。目標保留自己的名稱、顏色、圖示與父標籤。兩個參數都是標籤 Id,呼叫時請寫出參數名:
+寫反會刪錯標籤。目標是來源的子孫,或你自己的資料表還有外鍵指著來源(例如單選的分類欄位)時,會拋
+`InvalidOperationException`,什麼都不動:刪掉來源會依刪除行為把它們設成 null、連資料一起刪掉,或讓存檔失敗,
+而套件不知道它們該改指哪裡。先把它們改指目標並存檔,再合併。以 `Label.Id` 為主鍵的 1:1 伴生表(見「擴充 Label」)不算在內,
+它跟 `DeleteAsync` 一樣依刪除行為處理。
 
 想讓每個吃名稱的操作在任何資料庫上都走同一套規則,在 `AddLabeling` 裡設定 `NameNormalizer`,例如 `r.NameNormalizer = n => n.ToLowerInvariant();`。
 既有的標籤不會被改寫,不符合規則的要先改名。registry 封存後不能再換。
@@ -410,6 +422,8 @@ LocalDB 上 250 個名稱約 35–50 ms、500 個約 60–80 ms。這組實體�
   用 `b.Entity<Label>().Property(l => l.Name).UseCollation(…)` 給 `Label.Name` 二進位比對的 collation——
   SQL Server 用 `_BIN2`、PostgreSQL 用 `"C"`、SQLite 維持預設的 `BINARY`;改 collation 需要一次 migration。
 - **get-or-create 標籤有競態**:兩條路徑同時建同名標籤會撞 unique index,以「重讀驗證後採用既有標籤」處理;若重讀發現不是同名競態,原例外照拋。
+- **`MergeAsync` 執行途中貼到來源的連結可能會消失。** 合併先讀來源的連結、再存檔;這兩步之間別人貼到來源的連結,
+  會跟著來源被 cascade 刪掉,而且沒有錯誤訊息。請在沒有人正在用那個標籤貼標時合併。
 - **並發修改保護**:`Label.ConcurrencyStamp` 是並發戳記(每次透過 store 修改就輪換,不依賴資料庫功能,所有 provider 行為一致)。兩邊同時修改同一個標籤時,後存檔的一方會得到 `DbUpdateConcurrencyException` 而不是默默蓋掉對方——請接住這個例外,重讀後重試或提示使用者。例外拋到你手上之前,store 已經把它正在寫的標籤(更新的那一個,以及 `UpdateAsync` 的 lambda 搬移的標籤)從資料庫重讀,所以透過同一個 store(同一個 context)重讀拿到的就是資料庫的值,重試也才可能成功。這次重讀也會丟掉你自己對那些標籤做、還沒存的修改;衝突若出在你自己改過的別的東西上,store 不會動它。
 - **測試涵蓋 SQLite、SQL Server、PostgreSQL** 三個 provider(同一套測試,CI 每次都跑,EF Core 8;EF Core 9 / 10 那兩條只跑 SQLite)。注意名稱大小寫語意隨 collation 而異:SQLite 預設區分大小寫、SQL Server 預設不區分。
 - **`ILabelStore` 的寫入方法會呼叫你的 DbContext 的 `SaveChangesAsync`**——如果同一個 context 裡有其他未存檔的變更,會被一起送出。這是「與應用共用 DbContext」模式的固有取捨;若要隔離,請用獨立的 DbContext scope 呼叫 store。寫入方法拋出例外時(更新被擋下或存檔失敗),會先把自己對 context 做的修改撤掉,它們不會在之後被誤存,context 也還能繼續用。你自己未存的變更原樣保留,只有一個例外:並發衝突之後,正在寫的那個標籤會被重讀(見上面的「並發修改保護」)。在你自己開的交易裡(`BeginTransaction` 或 `TransactionScope`),寫入失敗時就算 EF 已經接受了也會撤回,因為你可能接著 rollback:這次動到的標籤與連結會回到呼叫前的樣子,連原值與並發戳記一起,所以 rollback 之後透過同一個 store 重試就能成功。同一次存檔裡被 EF 接受的、你自己的修改不在撤回之列;context 裡帶著這種修改的話,rollback 之後請照 EF Core 的建議丟掉它。

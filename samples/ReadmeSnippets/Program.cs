@@ -130,6 +130,14 @@ var withoutPaper = await store.QueryWithoutLabelsAsync<Note>(new[] { "paper" });
 var counts = await store.GetUsageCountsAsync();
 var uses   = counts.GetValueOrDefault(work.Id);
 
+// Duplicates ("peer review" and "reviewing"): move every link to one label, delete the other
+var dup = await store.CreateAsync("reviewing");
+await store.AttachAsync(note, "reviewing");                 // README 沒有這行:兩個都貼著,合併後留一條
+await store.AttachAsync(todo, "reviewing");                 // README 沒有這行:只貼來源,合併後改貼目標
+await store.MergeAsync(sourceId: dup.Id, targetId: review.Id);   // one save; see below for when it throws
+var afterMerge = (await store.GetLabelsOfAsync(note)).Select(l => l.Name).ToList();
+var todoAfterMerge = (await store.GetLabelsOfAsync(todo)).Select(l => l.Name).ToList();
+
 // README 沒有這段:先驗「還有子標籤時拋例外」,再掛一筆伴生資料(README「Extending Label」),
 // 清掉追蹤器,讓下面的刪除只能靠資料庫的 cascade,而不是 EF 追蹤器代勞。
 var deleteParentThrew = false;
@@ -153,6 +161,10 @@ Check(!await withoutPaper.AnyAsync(n => n.Id == note.Id), "QueryWithoutLabelsAsy
 var folding = new LabelRegistry { NameNormalizer = n => n.ToLowerInvariant() };   // README 用行內寫法提到的設定
 Check(folding.NameNormalizer!("Paper") == "paper", "NameNormalizer 設得上去");
 Check(!counts.ContainsKey(work.Id) && uses == 0, "GetUsageCountsAsync:沒被用到的標籤不在字典裡");
+Check(afterMerge.Count(n => n == "peer review") == 1 && !afterMerge.Contains("reviewing")
+      && todoAfterMerge.Contains("peer review") && !todoAfterMerge.Contains("reviewing")
+      && await store.FindAsync("reviewing") is null,
+      "MergeAsync:連結改貼目標、兩個都貼的只留一條、來源被刪掉");
 Check(deleteParentThrew, "DeleteAsync:還有子標籤時拋例外");
 Check(await store.FindAsync("peer review") is null
       && !await db.Set<LabelMeta>().AnyAsync(m => m.LabelId == review.Id)

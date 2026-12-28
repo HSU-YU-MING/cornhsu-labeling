@@ -198,6 +198,10 @@ var withoutPaper = await store.QueryWithoutLabelsAsync<Note>(new[] { "paper" });
 var counts = await store.GetUsageCountsAsync();
 var uses   = counts.GetValueOrDefault(work.Id);
 
+// Duplicates ("peer review" and "reviewing"): move every link to one label, delete the other
+var dup = await store.CreateAsync("reviewing");
+await store.MergeAsync(sourceId: dup.Id, targetId: review.Id);   // one save; see below for when it throws
+
 await store.DeleteAsync(review.Id);    // links on every type are removed by cascade;
                                        // throws while the label still has children
 ```
@@ -212,6 +216,17 @@ not clear the labels. If the entity already carries exactly these labels, nothin
 `SuggestLabelsAsync` matches in the database, so whether it ignores case depends on the provider and collation.
 `QueryWithoutLabelsAsync` returns an `IQueryable` you can keep composing, includes entities with no labels at
 all, and by default also excludes entities carrying a descendant of a listed label.
+
+`MergeAsync` folds one label into another in one `SaveChanges`: entities that carried only the source now
+carry the target and keep their `AttachedAt`, entities that carried both keep the target's link, the source's
+children move under the target, and the source is deleted. Links are read straight from the link tables, so
+entities your query filters hide (soft-deleted ones, say) are merged too. The target keeps its own name, color,
+icon and parent. Both arguments are label Ids, so name them at the call site: swapping them deletes the wrong label.
+It throws `InvalidOperationException` and changes nothing when the target is a descendant of the source, or when
+rows of your own still reference the source through a foreign key (a single-choice category column, say):
+deleting the source would set them to null, delete them or fail, depending on their delete behavior, and the
+package cannot know where they should point. Point them at the target and save, then merge. A 1:1 companion
+table keyed on `Label.Id` (see "Extending Label") does not count; it follows its delete behavior, as with `DeleteAsync`.
 
 To make every operation that takes a name follow one rule on any database, set `NameNormalizer` inside
 `AddLabeling`, for example `r.NameNormalizer = n => n.ToLowerInvariant();`. Existing labels are not rewritten,
@@ -470,6 +485,9 @@ on the same machine. A context that tracks few entities — for example one that
 - **Get-or-create has a race**: two paths creating the same name concurrently will collide on the
   unique index, which is handled by re-reading and adopting the existing label. If the re-read
   shows it was not a same-name race, the original exception propagates.
+- **A link attached to the source while `MergeAsync` runs can be lost.** The merge reads the source's links,
+  then saves; a link someone else attaches to the source in between is removed by the cascade along with the
+  source, without an error. Merge when nobody else is tagging with that label.
 - **Concurrent modification protection**: `Label.ConcurrencyStamp` is a concurrency token, rotated
   on every modification through the store. It does not rely on any database feature, so behaviour
   is identical across providers. When two callers modify the same label, the one that saves second

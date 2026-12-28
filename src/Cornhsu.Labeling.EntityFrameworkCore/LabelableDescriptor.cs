@@ -136,6 +136,59 @@ internal sealed class LabelableDescriptor<TEntity, TKey> : ILabelableOperations
         }
     }
 
+    public async Task<int> MoveLinksAsync(
+        DbContext db, Guid sourceId, Guid targetId, TrackerSnapshot undo, CancellationToken ct)
+    {
+        var links = db.Set<LabelLink<TEntity, TKey>>();
+
+        // 兩個標籤的連結全部載入追蹤器:之後以追蹤器為準,消費端還沒存的增刪也一起算進來。
+        // 直接查連結表、不經實體,消費端對實體設的查詢篩選器(例如軟刪除)濾不掉它們;連結型別自己的篩選器也略過
+        await links.IgnoreQueryFilters()
+            .Where(l => l.LabelId == sourceId || l.LabelId == targetId)
+            .LoadAsync(ct).ConfigureAwait(false);
+
+        var entries = db.ChangeTracker.Entries<LabelLink<TEntity, TKey>>()
+            .Where(e => e.Entity.LabelId == sourceId || e.Entity.LabelId == targetId)
+            .ToList();
+        var targetLinks = new Dictionary<TKey, Microsoft.EntityFrameworkCore.ChangeTracking.EntityEntry<LabelLink<TEntity, TKey>>>();
+        foreach (var entry in entries.Where(e => e.Entity.LabelId == targetId))
+            targetLinks[entry.Entity.EntityId] = entry;
+
+        var moved = 0;
+        foreach (var source in entries.Where(e => e.Entity.LabelId == sourceId))
+        {
+            if (source.State == EntityState.Deleted) continue;   // 消費端撕掉、還沒存的:實際上沒貼,不搬,照樣刪
+
+            // 來源的連結拿掉。還沒存的新連結 Remove 是直接 detach,還原時會放回 Added
+            var link = source.Entity;
+            undo.Capture(source, withValues: false);
+            links.Remove(link);
+
+            if (targetLinks.TryGetValue(link.EntityId, out var existing))
+            {
+                if (existing.State != EntityState.Deleted) continue;   // 兩個都貼著:留目標原本的連結與時間
+
+                // 目標的連結正等著刪除、來源的還貼著:實際上只貼了來源,所以取消刪除,時間改成來源的
+                undo.Capture(existing);
+                existing.State = EntityState.Unchanged;
+                existing.Property(l => l.AttachedAt).CurrentValue = link.AttachedAt;
+                moved++;
+                continue;
+            }
+
+            var added = new LabelLink<TEntity, TKey>
+            {
+                LabelId = targetId,
+                EntityId = link.EntityId,
+                AttachedAt = link.AttachedAt,   // 合併不是重新貼標:沿用原本貼上的時間
+            };
+            links.Add(added);
+            undo.Added(added);
+            moved++;
+        }
+        return moved;
+    }
+
     public async Task RemoveLinksAsync(
         DbContext db, ILabelable entity, IReadOnlyCollection<Guid> labelIds, TrackerSnapshot undo, CancellationToken ct)
     {

@@ -38,6 +38,17 @@ public static class LabelStoreExtensions
         where T : class, ILabelable
         => Require<ILabelExclusionQuery>(store, "excluding labels").QueryWithoutLabelsAsync<T>(labelNames, includeDescendants, ct);
 
+    /// <summary>
+    /// Merges the source label into the target label and deletes the source, in one save. See <see cref="ILabelMerger.MergeAsync"/> for the details.
+    /// Both parameters are label Ids, so name them at the call site (<c>sourceId: old.Id, targetId: keep.Id</c>): swapping them deletes the wrong label.
+    /// </summary>
+    /// <param name="store">The label store.</param>
+    /// <param name="sourceId">The label to merge away; it is deleted.</param>
+    /// <param name="targetId">The label to keep.</param>
+    /// <param name="ct">Cancellation token.</param>
+    public static Task MergeAsync(this ILabelStore store, Guid sourceId, Guid targetId, CancellationToken ct = default)
+        => Require<ILabelMerger>(store, "merging labels").MergeAsync(sourceId, targetId, ct);
+
     private static TCapability Require<TCapability>(ILabelStore store, string operation) where TCapability : class
     {
         if (store is null) throw new ArgumentNullException(nameof(store));

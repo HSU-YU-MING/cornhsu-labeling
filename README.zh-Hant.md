@@ -410,6 +410,11 @@ LocalDB 上 250 個名稱約 35–50 ms、500 個約 60–80 ms。這組實體�
 - **`QueryByLabelAsync`/`QueryByLabelsAsync` 回傳的查詢反映的是呼叫當下的標籤連結**:名稱(含子孫)在呼叫時就解析好,
   `LabelMatch.All` 給超過 8 個名稱時連符合的實體也在呼叫時算好,之後貼上或撕掉的連結不會改變這個查詢的結果。
   要最新結果請重新呼叫,不要重複列舉先前拿到的查詢。
+- **你的查詢篩選器(例如軟刪除)作用在實體上,不在連結上。** `QueryByLabelAsync`、`QueryByLabelsAsync`、`QueryWithoutLabelsAsync`
+  回傳的是你的實體集合上的查詢,篩選器照樣生效;要連被濾掉的一起看,在回傳的查詢上呼叫 `IgnoreQueryFilters()`
+  (EF Core 10 可以用 `IgnoreQueryFilters(["SoftDelete"])` 只關那一個具名篩選器)。跨型別的 `FindByLabelAsync`、`FindByLabelsAsync`
+  也會套用篩選器,而且關不掉;需要看到被濾掉的實體時,請改用指定型別的查詢。`GetUsageCountsAsync` 直接數連結,
+  被濾掉的實體也算在次數裡。`GetLabelsOfAsync`、`GetLabelsOfManyAsync` 讀的是你傳進去的實體,`MergeAsync` 也會搬被濾掉的實體的連結。
 - **`LabelRegistry` 必須全 App 單例。** EF Core 的 model cache 以 DbContext 型別為 key;同一個 DbContext 型別拿到不同 registry 會拿到錯的快取 model 且不會報錯。`AddLabeling` 已自動註冊為 Singleton。多租戶各自不同的可標記型別不支援(需自訂 `IModelCacheKeyFactory`)。
 - **標籤名稱全域唯一,包含跨階層**——「工作/雜項」和「生活/雜項」不能各有一個叫「雜項」的子標籤。
   這是刻意取捨:整個 API 以名稱定址(`AttachAsync`、`FindByLabelAsync` 都吃名稱字串),

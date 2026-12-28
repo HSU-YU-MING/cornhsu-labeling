@@ -18,6 +18,9 @@
     沒實作 `ILabelMerger` 的 store 呼叫時拋 `NotSupportedException`。相依樓地板(EF Core 8.0.11)不變,
     用到的 EF API 在 EF Core 8 與 10 的簽章相同(兩條線都實跑過)。
 
+- **文件**(none):README「Limitations」補上消費端的查詢篩選器(例如軟刪除)碰到各個查詢時的行為:
+  回傳 `IQueryable` 的查詢可以接 `IgnoreQueryFilters()`,跨型別查詢關不掉,使用次數照樣算被濾掉的實體。
+  行為沒有改,由新的 `QueryFilterTests` 釘住;「跨型別查詢略過篩選器」記進 ROADMAP 的「有觸發條件才做」。
 - **相依**(none):SourceLink 10.0.403 → 11.0.100(只在建置時用,套件的相依不變);測試與範例的 Microsoft.NET.Test.Sdk 18.12.0、
   xunit.runner.visualstudio 4.0.2、SQLitePCLRaw.bundle_e_sqlite3 3.0.5;CI 的 actions/setup-dotnet 6.1.0。
   合併 dependabot #33～#36、#38。發布套件的 EF Core 與 Roslyn 樓地板沒動。

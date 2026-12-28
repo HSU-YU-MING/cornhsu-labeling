@@ -30,6 +30,13 @@
   **觸發條件**：有人回報訊息不夠清楚。目前的解法是
   [docs/analyzer-rules.md](docs/analyzer-rules.md) 加上 `helpLinkUri`。
 
+- **跨型別查詢加「略過查詢篩選器」的選項**。`FindByLabelAsync`／`FindByLabelsAsync` 逐型別查實體集合,
+  消費端的查詢篩選器(例如軟刪除)照樣生效,目前關不掉;指定型別的查詢回傳 `IQueryable`,自己接
+  `IgnoreQueryFilters()` 就好,EF 10 的具名篩選器也能只關一個(2026-12-28 實測,`QueryFilterTests` 釘著現在的行為)。
+  真要做只能走選用介面加擴充方法(`ILabelStore` 不能加成員),是 minor。要先決定整組關掉、還是只關某幾個具名篩選器:
+  後者要 EF 10,而相依樓地板是 EF 8。**觸發條件**:有人需要在跨型別結果裡看到被濾掉的實體(例如「回收桶」畫面)。
+  QuillNest 目前沒有用 `HasQueryFilter`。
+
 ## 未來 major 的範疇（會破壞 API）
 
 - **標籤名稱改為「每父層唯一」**。現在是全域唯一，含跨階層 ——「工作/雜項」和
